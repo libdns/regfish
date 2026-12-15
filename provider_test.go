@@ -3,6 +3,8 @@ package regfish
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -26,6 +28,9 @@ type fakeAPI struct {
 	records []map[string]any
 	// calls counts the write requests by method.
 	calls map[string]int
+	// intercept, when set, sees every request first and answers it itself by
+	// returning true.
+	intercept func(w http.ResponseWriter, r *http.Request) bool
 }
 
 func newFakeAPI(t *testing.T) (*fakeAPI, *Provider) {
@@ -40,6 +45,9 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if f.intercept != nil && f.intercept(w, r) {
+		return
+	}
 	if r.Header.Get("x-api-key") != "test-key" {
 		writeEnvelope(w, http.StatusUnauthorized, nil, "Unauthorized")
 		return
@@ -93,14 +101,28 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// find returns the index of a record with the same name, type and data.
+// find returns the index of a record the API would take for the same one. Like
+// the server it keys an MX on name, type and target, and every other type on
+// its whole value: a CAA on flags, tag and value, an SRV on all four fields, a
+// TLSA on all four fields.
 func (f *fakeAPI) find(record map[string]any) int {
+	key := identityKey(record)
 	for i, other := range f.records {
-		if other["name"] == record["name"] && other["type"] == record["type"] && other["data"] == record["data"] {
+		if identityKey(other) == key {
 			return i
 		}
 	}
 	return -1
+}
+
+func identityKey(record map[string]any) string {
+	key := fmt.Sprint(record["name"], " ", record["type"], " ", record["data"])
+	if record["type"] != "MX" {
+		for _, field := range []string{"priority", "weight", "port", "flags", "tag", "usage", "selector", "matching_type"} {
+			key += fmt.Sprint(" ", record[field])
+		}
+	}
+	return key
 }
 
 // seed stores a record as if it had been created earlier.
@@ -714,5 +736,299 @@ func TestMarshalJSONUsesTheDocumentedKey(t *testing.T) {
 	}
 	if string(encoded) != `{"api_token":"secret"}` {
 		t.Fatalf("unexpected encoding %s", encoded)
+	}
+}
+
+func init() {
+	// Keep the retry pauses out of the test run time.
+	retryDelays = []time.Duration{time.Millisecond, time.Millisecond}
+}
+
+// TestCAAWithOneValueAndTwoTags covers the usual pair "issue" and "issuewild"
+// for one CA. The API holds both, so SetRecords must not refuse them.
+func TestCAAWithOneValueAndTwoTags(t *testing.T) {
+	api, provider := newFakeAPI(t)
+	if _, err := provider.SetRecords(context.Background(), testZone, []libdns.Record{
+		libdns.CAA{Name: "@", Tag: "issue", Value: "letsencrypt.org"},
+		libdns.CAA{Name: "@", Tag: "issuewild", Value: "letsencrypt.org"},
+	}); err != nil {
+		t.Fatalf("SetRecords: %v", err)
+	}
+	if len(api.records) != 2 {
+		t.Fatalf("expected two CAA records, got %v", api.records)
+	}
+}
+
+// TestSRVWithOneTargetAndTwoPorts covers two services on one host.
+func TestSRVWithOneTargetAndTwoPorts(t *testing.T) {
+	api, provider := newFakeAPI(t)
+	if _, err := provider.SetRecords(context.Background(), testZone, []libdns.Record{
+		libdns.SRV{Service: "sip", Transport: "tcp", Name: "@", Priority: 10, Weight: 5, Port: 5060, Target: "sip.example.com."},
+		libdns.SRV{Service: "sip", Transport: "tcp", Name: "@", Priority: 10, Weight: 5, Port: 5061, Target: "sip.example.com."},
+	}); err != nil {
+		t.Fatalf("SetRecords: %v", err)
+	}
+	if len(api.records) != 2 {
+		t.Fatalf("expected two SRV records, got %v", api.records)
+	}
+}
+
+// TestAppendedRecordsCarryTheirID: the ID lets a key without read access
+// delete exactly the record it created.
+func TestAppendedRecordsCarryTheirID(t *testing.T) {
+	_, provider := newFakeAPI(t)
+	created, err := provider.AppendRecords(context.Background(), testZone, []libdns.Record{
+		libdns.TXT{Name: "_acme-challenge", Text: "token"},
+	})
+	if err != nil {
+		t.Fatalf("AppendRecords: %v", err)
+	}
+	id, ok := recordIDOf(created[0])
+	if !ok || id <= 0 {
+		t.Fatalf("expected a RecordID in ProviderData, got %#v", created[0])
+	}
+}
+
+// TestIncompleteCreateAnswerIsAnError reproduces the path certmagic takes: the
+// record AppendRecords returns goes to DeleteRecords on cleanup. An answer
+// without the record used to come back as a record with an empty type and
+// value, and the cleanup then deleted every record at the zone apex.
+func TestIncompleteCreateAnswerIsAnError(t *testing.T) {
+	answers := map[string]string{
+		"no response member": `{"success":true}`,
+		"empty record":       `{"success":true,"code":0,"response":{}}`,
+		"record without id":  `{"success":true,"code":0,"response":{"name":"_acme-challenge.example.com.","type":"TXT","data":"token"}}`,
+		"another name":       `{"success":true,"code":0,"response":{"id":7,"name":"example.com.","type":"TXT","data":"token"}}`,
+		"another type":       `{"success":true,"code":0,"response":{"id":7,"name":"_acme-challenge.example.com.","type":"A","data":"token"}}`,
+		"no value":           `{"success":true,"code":0,"response":{"id":7,"name":"_acme-challenge.example.com.","type":"TXT","data":""}}`,
+	}
+	for name, answer := range answers {
+		answer := answer
+		t.Run(name, func(t *testing.T) {
+			api, provider := newFakeAPI(t)
+			api.seed(map[string]any{"name": "example.com.", "type": "A", "data": "192.0.2.1"})
+			api.seed(map[string]any{"name": "example.com.", "type": "MX", "data": "mail.example.com.", "priority": 10})
+			api.intercept = func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method != http.MethodPost {
+					return false
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(answer))
+				return true
+			}
+
+			created, err := provider.AppendRecords(context.Background(), testZone, []libdns.Record{
+				libdns.TXT{Name: "_acme-challenge", Text: "token"},
+			})
+			if err == nil {
+				t.Fatalf("expected an error, got records %#v", created)
+			}
+			if len(created) != 0 {
+				t.Fatalf("expected no records, got %#v", created)
+			}
+			// Even a caller that ignores the error cannot widen a delete.
+			if _, err := provider.DeleteRecords(context.Background(), testZone, created); err != nil {
+				t.Fatalf("DeleteRecords: %v", err)
+			}
+			equalLines(t, api.summary(), []string{"example.com. A 192.0.2.1", "example.com. MX mail.example.com."})
+		})
+	}
+}
+
+// denyReads answers every read like the API does for a key without dns:read.
+func denyReads(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	writeEnvelope(w, http.StatusForbidden, nil, "API key lacks permission 'dns:read' for operation 'GetRecordsByDomain'")
+	return true
+}
+
+// TestDeleteWithoutReadAccess covers a key that holds dns:write alone. The
+// ACME cleanup passes back the record AppendRecords returned, which carries
+// its ID, so it works without listing the zone.
+func TestDeleteWithoutReadAccess(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("record from AppendRecords is deleted by its ID", func(t *testing.T) {
+		api, provider := newFakeAPI(t)
+		api.seed(map[string]any{"name": "example.com.", "type": "A", "data": "192.0.2.1"})
+		api.intercept = denyReads
+		created, err := provider.AppendRecords(ctx, testZone, []libdns.Record{
+			libdns.TXT{Name: "_acme-challenge", Text: "token"},
+		})
+		if err != nil {
+			t.Fatalf("AppendRecords: %v", err)
+		}
+		deleted, err := provider.DeleteRecords(ctx, testZone, created)
+		if err != nil {
+			t.Fatalf("DeleteRecords: %v", err)
+		}
+		if len(deleted) != 1 {
+			t.Fatalf("expected one deleted record, got %#v", deleted)
+		}
+		equalLines(t, api.summary(), []string{"example.com. A 192.0.2.1"})
+	})
+
+	t.Run("record without ID fails and deletes nothing", func(t *testing.T) {
+		api, provider := newFakeAPI(t)
+		api.seed(map[string]any{"name": "_acme-challenge.example.com.", "type": "TXT", "data": "token"})
+		api.intercept = denyReads
+		_, err := provider.DeleteRecords(ctx, testZone, []libdns.Record{libdns.TXT{Name: "_acme-challenge", Text: "token"}})
+		if err == nil || !strings.Contains(err.Error(), "dns:read") {
+			t.Fatalf("expected the denied read as error, got %v", err)
+		}
+		if api.calls[http.MethodDelete] != 0 {
+			t.Fatalf("expected no DELETE, got %v", api.calls)
+		}
+	})
+
+	t.Run("wildcard with ID fails and deletes nothing", func(t *testing.T) {
+		api, provider := newFakeAPI(t)
+		api.intercept = denyReads
+		_, err := provider.DeleteRecords(ctx, testZone, []libdns.Record{libdns.TXT{Name: "_acme-challenge", ProviderData: RecordID(5)}})
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if api.calls[http.MethodDelete] != 0 {
+			t.Fatalf("expected no DELETE, got %v", api.calls)
+		}
+	})
+
+	t.Run("one unmatchable record stops the whole call", func(t *testing.T) {
+		api, provider := newFakeAPI(t)
+		api.intercept = denyReads
+		_, err := provider.DeleteRecords(ctx, testZone, []libdns.Record{
+			libdns.TXT{Name: "_acme-challenge", Text: "a", ProviderData: RecordID(5)},
+			libdns.TXT{Name: "_acme-challenge", Text: "b"},
+		})
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if api.calls[http.MethodDelete] != 0 {
+			t.Fatalf("expected no DELETE, got %v", api.calls)
+		}
+	})
+}
+
+// TestIDIsIgnoredWhenTheZoneCanBeRead: with read access the record is matched
+// by name, type and value; a stale or foreign ID changes nothing.
+func TestIDIsIgnoredWhenTheZoneCanBeRead(t *testing.T) {
+	api, provider := newFakeAPI(t)
+	api.seed(map[string]any{"name": "www.example.com.", "type": "A", "data": "192.0.2.1"})
+	api.seed(map[string]any{"name": "_acme-challenge.example.com.", "type": "TXT", "data": "token"})
+	firstID := RecordID(api.records[0]["id"].(int))
+
+	if _, err := provider.DeleteRecords(context.Background(), testZone, []libdns.Record{
+		libdns.TXT{Name: "_acme-challenge", Text: "token", ProviderData: firstID},
+	}); err != nil {
+		t.Fatalf("DeleteRecords: %v", err)
+	}
+	equalLines(t, api.summary(), []string{"www.example.com. A 192.0.2.1"})
+}
+
+// TestTransientFailuresAreRetried covers reads and deletes, which are safe to
+// repeat.
+func TestTransientFailuresAreRetried(t *testing.T) {
+	for _, status := range []int{http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusTooManyRequests} {
+		status := status
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			api, provider := newFakeAPI(t)
+			api.seed(map[string]any{"name": "www.example.com.", "type": "TXT", "data": "x"})
+			failures := map[string]int{}
+			api.intercept = func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method == http.MethodPost || failures[r.Method] >= 1 {
+					return false
+				}
+				failures[r.Method]++
+				writeEnvelope(w, status, nil, "temporary failure")
+				return true
+			}
+			if _, err := provider.DeleteRecords(context.Background(), testZone, []libdns.Record{libdns.TXT{Name: "www", Text: "x"}}); err != nil {
+				t.Fatalf("DeleteRecords: %v", err)
+			}
+			if failures[http.MethodGet] != 1 || failures[http.MethodDelete] != 1 {
+				t.Fatalf("expected one failed GET and DELETE, got %v", failures)
+			}
+			equalLines(t, api.summary(), nil)
+		})
+	}
+}
+
+// TestPermanentFailuresAreNotRetried: a Domain-Guardian block (HTTP 500 on the
+// record endpoints) and a create are never repeated.
+func TestPermanentFailuresAreNotRetried(t *testing.T) {
+	t.Run("domain guardian", func(t *testing.T) {
+		api, provider := newFakeAPI(t)
+		api.seed(map[string]any{"name": "www.example.com.", "type": "TXT", "data": "x"})
+		deletes := 0
+		api.intercept = func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != http.MethodDelete {
+				return false
+			}
+			deletes++
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"success":false,"code":1,"error":"Blocked by Domain Guardian: this action requires an interactive 2FA confirmation."}`))
+			return true
+		}
+		_, err := provider.DeleteRecords(context.Background(), testZone, []libdns.Record{libdns.TXT{Name: "www", Text: "x"}})
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if deletes != 1 {
+			t.Fatalf("expected one DELETE, got %d", deletes)
+		}
+	})
+
+	t.Run("create", func(t *testing.T) {
+		api, provider := newFakeAPI(t)
+		posts := 0
+		api.intercept = func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != http.MethodPost {
+				return false
+			}
+			posts++
+			writeEnvelope(w, http.StatusBadGateway, nil, "bad gateway")
+			return true
+		}
+		if _, err := provider.AppendRecords(context.Background(), testZone, []libdns.Record{libdns.TXT{Name: "www", Text: "x"}}); err == nil {
+			t.Fatal("expected an error")
+		}
+		if posts != 1 {
+			t.Fatalf("expected one POST, got %d", posts)
+		}
+	})
+}
+
+// TestWaitingCallerHonoursItsContext: a call that waits for another one gives
+// up when its own context ends instead of waiting for the other to finish.
+func TestWaitingCallerHonoursItsContext(t *testing.T) {
+	api, provider := newFakeAPI(t)
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	var once sync.Once
+	api.intercept = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodGet {
+			return false
+		}
+		once.Do(func() { close(entered) })
+		<-release
+		return false
+	}
+	defer close(release)
+
+	go func() { _, _ = provider.GetRecords(context.Background(), testZone) }()
+	<-entered
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err := provider.GetRecords(ctx, testZone)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected the deadline as error, got %v", err)
+	}
+	if waited := time.Since(started); waited > time.Second {
+		t.Fatalf("the waiting caller blocked for %v", waited)
 	}
 }

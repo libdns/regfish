@@ -150,6 +150,10 @@ func fromAPIRecord(rec rfns.Record, zone string) libdns.Record {
 	name := relativeName(rec.Name, zone)
 	ttl := time.Duration(rec.TTL) * time.Second
 	generic := libdns.RR{Name: name, TTL: ttl, Type: rec.Type, Data: rec.Data}
+	var id any
+	if rec.ID > 0 {
+		id = RecordID(rec.ID)
+	}
 
 	switch strings.ToUpper(rec.Type) {
 	case "A", "AAAA":
@@ -157,18 +161,18 @@ func fromAPIRecord(rec rfns.Record, zone string) libdns.Record {
 		if err != nil {
 			return generic
 		}
-		return libdns.Address{Name: name, TTL: ttl, IP: ip}
+		return libdns.Address{Name: name, TTL: ttl, IP: ip, ProviderData: id}
 	case "TXT":
-		return libdns.TXT{Name: name, TTL: ttl, Text: rec.Data}
+		return libdns.TXT{Name: name, TTL: ttl, Text: rec.Data, ProviderData: id}
 	case "CNAME":
-		return libdns.CNAME{Name: name, TTL: ttl, Target: rec.Data}
+		return libdns.CNAME{Name: name, TTL: ttl, Target: rec.Data, ProviderData: id}
 	case "NS":
-		return libdns.NS{Name: name, TTL: ttl, Target: rec.Data}
+		return libdns.NS{Name: name, TTL: ttl, Target: rec.Data, ProviderData: id}
 	case "MX":
 		if rec.Priority == nil || !fitsUint16(*rec.Priority) {
 			return generic
 		}
-		return libdns.MX{Name: name, TTL: ttl, Preference: uint16(*rec.Priority), Target: rec.Data}
+		return libdns.MX{Name: name, TTL: ttl, Preference: uint16(*rec.Priority), Target: rec.Data, ProviderData: id}
 	case "SRV":
 		if rec.Priority == nil || rec.Weight == nil || rec.Port == nil ||
 			!fitsUint16(*rec.Priority) || !fitsUint16(*rec.Weight) || !fitsUint16(*rec.Port) {
@@ -180,6 +184,8 @@ func fromAPIRecord(rec rfns.Record, zone string) libdns.Record {
 			Weight:   uint16(*rec.Weight),
 			Port:     uint16(*rec.Port),
 			Target:   rec.Data,
+
+			ProviderData: id,
 		}
 		// "_service._transport.name"; anything else keeps the name as it is.
 		labels := strings.SplitN(name, ".", 3)
@@ -198,7 +204,7 @@ func fromAPIRecord(rec rfns.Record, zone string) libdns.Record {
 		if rec.Flags == nil || rec.Tag == nil || *rec.Flags < 0 || *rec.Flags > 255 {
 			return generic
 		}
-		return libdns.CAA{Name: name, TTL: ttl, Flags: uint8(*rec.Flags), Tag: *rec.Tag, Value: rec.Data}
+		return libdns.CAA{Name: name, TTL: ttl, Flags: uint8(*rec.Flags), Tag: *rec.Tag, Value: rec.Data, ProviderData: id}
 	case "TLSA":
 		if rec.Usage != nil && rec.Selector != nil && rec.MatchingType != nil {
 			generic.Data = fmt.Sprintf("%d %d %d %s", *rec.Usage, *rec.Selector, *rec.MatchingType, rec.Data)
@@ -242,10 +248,45 @@ func sameData(a, b rfns.Record) bool {
 	}
 }
 
+// sameIdentity reports whether the API takes two records of the same name and
+// type for the same record and refuses to hold both. It keys an MX on its
+// target alone, so two MX records that differ only in priority collide. Every
+// other type is keyed on its whole value: a CAA on flags, tag and value, an
+// SRV on priority, weight, port and target, a TLSA on all four fields.
+func sameIdentity(a, b rfns.Record) bool {
+	if strings.EqualFold(a.Type, "MX") {
+		return sameTarget(a, b)
+	}
+	return sameData(a, b)
+}
+
+// recordIDOf returns the RecordID a record carries in its ProviderData.
+func recordIDOf(record libdns.Record) (RecordID, bool) {
+	var data any
+	switch r := record.(type) {
+	case libdns.Address:
+		data = r.ProviderData
+	case libdns.TXT:
+		data = r.ProviderData
+	case libdns.CNAME:
+		data = r.ProviderData
+	case libdns.NS:
+		data = r.ProviderData
+	case libdns.MX:
+		data = r.ProviderData
+	case libdns.SRV:
+		data = r.ProviderData
+	case libdns.CAA:
+		data = r.ProviderData
+	case libdns.ServiceBinding:
+		data = r.ProviderData
+	}
+	id, ok := data.(RecordID)
+	return id, ok && id > 0
+}
+
 // sameTarget reports whether two API records of the same name and type hold
-// the same "data" value. This is the identity the API itself uses: it rejects
-// a second record with the same name, type and data even if, say, the MX
-// priority differs.
+// the same "data" value, ignoring priority and the other parameters.
 func sameTarget(a, b rfns.Record) bool {
 	a.Priority, a.Weight, a.Port, a.Flags, a.Tag = nil, nil, nil, nil, nil
 	a.Usage, a.Selector, a.MatchingType = nil, nil, nil
