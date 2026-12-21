@@ -1,8 +1,7 @@
-github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/libdns/libdns v1.1.1 h1:wPrHrXILoSHKWJKGd0EiAVmiJbFShguILTg9leS/P/U=
 github.com/libdns/libdns v1.1.1/go.mod h1:4Bj9+5CQiNMVGf87wjX4CY3HQJypUHRuLvlsfsZqLWQ=
-github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
-github.com/regfish/regfish-dnsapi-go v0.4.0 h1:0jh0FZLEr4HSElkLDhqPlIyM6iS5rApjryzQoNJByAo=
-github.com/regfish/regfish-dnsapi-go v0.4.0/go.mod h1:mHf/fySsJpUzViDmIq2Zl+Y2MeRd9lvKuaQkewWKr4w=
-github.com/stretchr/testify v1.9.0 h1:HtqpIVDClZ4nwg75+f6Lvsy/wHu+3BoSGCbBAcpTsTg=
+github.com/regfish/regfish-dnsapi-go v0.6.0 h1:NWKp7sRTzCbnW8jqQ+Yoc1wxOOP7S9EOchPHPY9yjS8=
+github.com/regfish/regfish-dnsapi-go v0.6.0/go.mod h1:pP6Aw0EcNkDS5vOxANJMkMptK+ciriPwll5dQIGZqrI=
+github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
+go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
 gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
